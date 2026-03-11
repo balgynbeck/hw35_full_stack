@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaPg } from '@prisma/adapter-pg';
 import 'dotenv/config';
-import { PrismaClient } from '../generated/prisma';
+import { PrismaClient } from 'src/generated/prisma/client';
 
 @Injectable()
 export class PrismaService
@@ -19,7 +19,6 @@ export class PrismaService
     });
     super({ adapter });
   }
-
   async onModuleInit() {
     try {
       await this.$connect();

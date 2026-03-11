@@ -1,30 +1,35 @@
 import {
+  BadRequestException,
   Injectable,
-  ConflictException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { ConfigService } from '@nestjs/config';
 import * as argon2 from 'argon2';
+import { Response } from 'express';
 import { PrismaService } from '../prisma/prisma.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
+import { JwtPayload, TokenPair } from './interfaces/jwt.interface';
+
+const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN ?? 'localhost';
+const REFRESH_TOKEN_EXPIRY_DAYS = 7;
 
 @Injectable()
 export class AuthService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly jwtService: JwtService,
-    private readonly configService: ConfigService,
+    private readonly jwt: JwtService,
   ) {}
 
-  async register(dto: RegisterDto) {
-    const existingUser = await this.prisma.user.findUnique({
+  // ─── Register ────────────────────────────────────────────────────────────────
+
+  async register(dto: RegisterDto, res: Response) {
+    const existing = await this.prisma.user.findUnique({
       where: { email: dto.email },
     });
 
-    if (existingUser) {
-      throw new ConflictException('User with this email already exists');
+    if (existing) {
+      throw new BadRequestException('User with this email already exists');
     }
 
     const hashedPassword = await argon2.hash(dto.password);
@@ -32,15 +37,20 @@ export class AuthService {
     const user = await this.prisma.user.create({
       data: {
         email: dto.email,
+        name: dto.name,
         password: hashedPassword,
       },
     });
 
-    const tokens = await this.generateTokens(user.id, user.email);
-    return tokens;
+    const tokens = this.generateTokens({ sub: user.id, email: user.email });
+    this.setRefreshCookie(res, tokens.refreshToken);
+
+    return { accessToken: tokens.accessToken };
   }
 
-  async login(dto: LoginDto) {
+  // ─── Login ────────────────────────────────────────────────────────────────────
+
+  async login(dto: LoginDto, res: Response) {
     const user = await this.prisma.user.findUnique({
       where: { email: dto.email },
     });
@@ -49,37 +59,86 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    const passwordMatches = await argon2.verify(user.password, dto.password);
-    if (!passwordMatches) {
+    const passwordValid = await argon2.verify(user.password, dto.password);
+    if (!passwordValid) {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    const tokens = await this.generateTokens(user.id, user.email);
-    return tokens;
+    const tokens = this.generateTokens({ sub: user.id, email: user.email });
+    this.setRefreshCookie(res, tokens.refreshToken);
+
+    return { accessToken: tokens.accessToken };
   }
 
-  async refreshTokens(userId: number, email: string) {
-    const tokens = await this.generateTokens(userId, email);
-    return tokens;
+  // ─── Refresh ──────────────────────────────────────────────────────────────────
+
+  async refresh(refreshToken: string | undefined, res: Response) {
+    if (!refreshToken) {
+      throw new UnauthorizedException('Refresh token not found');
+    }
+
+    let payload: JwtPayload;
+    try {
+      payload = this.jwt.verify<JwtPayload>(refreshToken, {
+        secret: process.env.JWT_REFRESH_SECRET ?? 'refresh-secret',
+      });
+    } catch {
+      throw new UnauthorizedException('Invalid or expired refresh token');
+    }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('User not found');
+    }
+
+    const tokens = this.generateTokens({ sub: user.id, email: user.email });
+    this.setRefreshCookie(res, tokens.refreshToken);
+
+    return { accessToken: tokens.accessToken };
   }
 
-  private async generateTokens(userId: number, email: string) {
-    const payload = { sub: userId, email };
+  // ─── Logout ───────────────────────────────────────────────────────────────────
 
-    const [accessToken, refreshToken] = await Promise.all([
-      this.jwtService.signAsync(payload, {
-  secret: this.configService.get<string>('JWT_ACCESS_SECRET'),
-  expiresIn: this.configService.get('JWT_ACCESS_EXPIRES_IN', '15m') as any,
-}),
-this.jwtService.signAsync(payload, {
-  secret: this.configService.get<string>('JWT_REFRESH_SECRET'),
-  expiresIn: this.configService.get('JWT_REFRESH_EXPIRES_IN', '7d') as any,
-}),
-    ]);
+  logout(res: Response) {
+    res.clearCookie('refreshToken', {
+      httpOnly: true,
+      domain: COOKIE_DOMAIN,
+      secure: true,
+      sameSite: 'none',
+    });
 
-    return {
-      accessToken,
-      refreshToken,
-    };
+    return { message: 'Successfully logged out' };
+  }
+
+  // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+  private generateTokens(payload: JwtPayload): TokenPair {
+    const accessToken = this.jwt.sign(payload, {
+      secret: process.env.JWT_ACCESS_SECRET ?? 'access-secret',
+      expiresIn: '15m',
+    });
+
+    const refreshToken = this.jwt.sign(payload, {
+      secret: process.env.JWT_REFRESH_SECRET ?? 'refresh-secret',
+      expiresIn: `${REFRESH_TOKEN_EXPIRY_DAYS}d`,
+    });
+
+    return { accessToken, refreshToken };
+  }
+
+  private setRefreshCookie(res: Response, token: string) {
+    const expires = new Date();
+    expires.setDate(expires.getDate() + REFRESH_TOKEN_EXPIRY_DAYS);
+
+    res.cookie('refreshToken', token, {
+      httpOnly: true,
+      expires,
+      domain: COOKIE_DOMAIN,
+      secure: true,
+      sameSite: 'none',
+    });
   }
 }

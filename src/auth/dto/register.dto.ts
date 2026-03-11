@@ -1,13 +1,17 @@
-import { IsEmail, IsString, MinLength } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
+import { IsEmail, IsString, MinLength } from 'class-validator';
 
 export class RegisterDto {
-  @ApiProperty({ example: 'user@example.com', description: 'Valid email address' })
-  @IsEmail({}, { message: 'Please provide a valid email address' })
+  @ApiProperty({ example: 'user@mail.com' })
+  @IsEmail()
   email: string;
 
-  @ApiProperty({ example: 'password123', description: 'Password (min 6 characters)' })
+  @ApiProperty({ example: 'User' })
   @IsString()
-  @MinLength(6, { message: 'Password must be at least 6 characters long' })
+  name: string;
+
+  @ApiProperty({ example: '123456', minLength: 6 })
+  @IsString()
+  @MinLength(6)
   password: string;
 }
